@@ -2,7 +2,7 @@
 
 // Sert à vérifier qu'un téléphone tourne bien la dernière version déployée
 // (utile pour exclure un cache navigateur obsolète en cas de bug).
-const BUILD_ID = "v7-noise-alerts-selftest";
+const BUILD_ID = "v8-appairage-securise";
 const buildTagEl = document.getElementById("build-tag");
 if (buildTagEl) buildTagEl.textContent = "build " + BUILD_ID;
 
@@ -148,10 +148,63 @@ async function getMicStream() {
   throw lastErr;
 }
 
+// --- Appairage ---------------------------------------------------------------
+// Le code d'appairage fait 12 caractères. Les 6 premiers désignent la « salle »
+// (identifiant PeerJS, connu du service public de mise en relation) ; les 6
+// suivants sont un secret qui ne quitte jamais les deux téléphones. Deviner ou
+// énumérer l'identifiant ne suffit donc pas pour écouter : le micro n'envoie
+// le son qu'à un parent qui prouve connaître le secret, en signant un défi
+// aléatoire (HMAC) — le secret lui-même n'est jamais transmis.
 const PEER_ID_PREFIX = "babyphone-";
+// Sans 0/O ni 1/I, trop faciles à confondre à la saisie. 32 symboles = 5 bits.
+const CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const ROOM_LENGTH = 6;
+const SECRET_LENGTH = 6;
+const AUTH_TIMEOUT_MS = 10000;
+// Plafond de connexions en attente de preuve : borne les ressources qu'un
+// inconnu peut mobiliser sur le téléphone de la chambre.
+const MAX_PENDING_AUTH = 8;
 
-function randomCode() {
-  return String(Math.floor(1000 + Math.random() * 9000));
+function randomSymbols(length) {
+  const bytes = crypto.getRandomValues(new Uint8Array(length));
+  let out = "";
+  for (const b of bytes) out += CODE_ALPHABET[b & 31];
+  return out;
+}
+
+function generatePairingCode() {
+  return { room: randomSymbols(ROOM_LENGTH), secret: randomSymbols(SECRET_LENGTH) };
+}
+
+function formatPairingCode(pairing) {
+  return (pairing.room + pairing.secret).match(/.{4}/g).join("-");
+}
+
+// Accepte la saisie avec ou sans tirets/espaces, en minuscules ou majuscules.
+function parsePairingCode(input) {
+  const clean = String(input || "").toUpperCase().replace(/[\s-]/g, "");
+  if (clean.length !== ROOM_LENGTH + SECRET_LENGTH) return null;
+  for (const ch of clean) if (!CODE_ALPHABET.includes(ch)) return null;
+  return { room: clean.slice(0, ROOM_LENGTH), secret: clean.slice(ROOM_LENGTH) };
+}
+
+function toHex(bytes) {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function randomNonce() {
+  return toHex(crypto.getRandomValues(new Uint8Array(16)));
+}
+
+// Preuve = HMAC-SHA256(secret, défi | id du micro | id du parent). La lier aux
+// deux identifiants empêche de la rejouer sur une autre connexion.
+async function pairingProof(secret, nonce, micPeerId, parentPeerId) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
+  );
+  const mac = await crypto.subtle.sign("HMAC", key, enc.encode(`${nonce}|${micPeerId}|${parentPeerId}`));
+  return toHex(new Uint8Array(mac));
 }
 
 // --- Mesure du niveau sonore ----------------------------------------------
@@ -378,13 +431,17 @@ async function injectTestTone() {
 
 async function connectMicPeer(attempt = 0) {
   const iceServers = await getIceServers();
-  const code = randomCode();
-  const peer = new Peer(PEER_ID_PREFIX + code, { config: { iceServers } });
+  const pairing = generatePairingCode();
+  const peer = new Peer(PEER_ID_PREFIX + pairing.room, { config: { iceServers } });
   micState.peer = peer;
+  let pendingAuth = 0;
 
   peer.on("open", () => {
+    const code = formatPairingCode(pairing);
     micCodeEl.textContent = code;
-    renderQr(micQrEl, `${location.origin}${location.pathname}?role=parent&code=${code}`);
+    // Le code voyage dans le fragment (#…) du lien : le navigateur ne
+    // l'envoie à aucun serveur, contrairement à un paramètre ?code=.
+    renderQr(micQrEl, `${location.origin}${location.pathname}?role=parent#code=${code}`);
     micPairingEl.hidden = false;
     setMicStatus("En attente du parent…", "pending");
   });
@@ -396,46 +453,104 @@ async function connectMicPeer(attempt = 0) {
   // ne relaie pas de façon fiable : un côté voit "connecté", l'autre jamais.)
   // Cette connexion sert ensuite à envoyer l'état du micro au parent et à
   // recevoir ses demandes de test.
-  peer.on("connection", (conn) => {
+  //
+  // Rien n'est envoyé — ni son, ni état du micro — tant que le parent n'a pas
+  // prouvé qu'il connaît le secret du code d'appairage.
+  const acceptParent = (conn) => {
     micState.conn = conn;
-    conn.on("data", handleMicMessage);
+    sendHeartbeat();
+    const call = peer.call(conn.peer, micState.stream);
+    micState.call = call;
+    micState.active = true;
 
-    const startCall = () => {
-      sendHeartbeat();
-      const call = peer.call(conn.peer, micState.stream);
-      micState.call = call;
-      micState.active = true;
+    call.on("close", () => {
+      // Un parent qui se reconnecte remplace l'appel courant : la fermeture
+      // tardive de son ancien appel ne doit pas afficher "déconnecté".
+      if (micState.call !== call) return;
+      micState.active = false;
+      micPairingEl.hidden = false;
+      micLiveEl.hidden = true;
+      micStopBtn.hidden = true;
+      setMicStatus("Parent déconnecté — en attente…", "pending");
+    });
 
-      call.on("close", () => {
-        micState.active = false;
-        micPairingEl.hidden = false;
-        micLiveEl.hidden = true;
-        micStopBtn.hidden = true;
-        setMicStatus("Parent déconnecté — en attente…", "pending");
-      });
+    watchIceState(
+      call.peerConnection,
+      () => setMicStatus("Connexion réseau perdue avec le parent", "error"),
+      () => setMicStatus("Connecté", "connected")
+    );
 
-      watchIceState(
-        call.peerConnection,
-        () => setMicStatus("Connexion réseau perdue avec le parent", "error"),
-        () => setMicStatus("Connecté", "connected")
-      );
+    micPairingEl.hidden = true;
+    micLiveEl.hidden = false;
+    micStopBtn.hidden = false;
+    // "Connecté" n'est confirmé que par watchIceState ci-dessus.
+    setMicStatus("Connexion en cours…", "pending");
 
-      micPairingEl.hidden = true;
-      micLiveEl.hidden = false;
-      micStopBtn.hidden = false;
-      // "Connecté" n'est confirmé que par watchIceState ci-dessus.
-      setMicStatus("Connexion en cours…", "pending");
+    setTimeout(() => {
+      const state = call.peerConnection && call.peerConnection.iceConnectionState;
+      if (state !== "connected" && state !== "completed") {
+        setMicStatus("Ça prend du temps… vérifiez le réseau des deux téléphones", "pending");
+      }
+    }, 12000);
+  };
 
-      setTimeout(() => {
-        const state = call.peerConnection && call.peerConnection.iceConnectionState;
-        if (state !== "connected" && state !== "completed") {
-          setMicStatus("Ça prend du temps… vérifiez le réseau des deux téléphones", "pending");
-        }
-      }, 12000);
+  peer.on("connection", (conn) => {
+    if (pendingAuth >= MAX_PENDING_AUTH) {
+      conn.close();
+      return;
+    }
+    pendingAuth++;
+    const nonce = randomNonce();
+    let state = "pending"; // → "checking" → "granted" | "denied"
+
+    const settle = (next) => {
+      if (state !== "pending" && state !== "checking") return false;
+      state = next;
+      pendingAuth--;
+      clearTimeout(authTimer);
+      return true;
     };
+    const deny = () => {
+      if (!settle("denied")) return;
+      try {
+        if (conn.open) conn.send({ type: "denied" });
+      } catch (err) { /* connexion déjà fermée */ }
+      // Laisse au refus le temps de partir avant de couper.
+      setTimeout(() => conn.close(), 300);
+    };
+    const authTimer = setTimeout(deny, AUTH_TIMEOUT_MS);
+    conn.on("close", () => settle("denied"));
+    conn.on("error", () => deny());
 
-    if (conn.open) startCall();
-    else conn.on("open", startCall);
+    conn.on("data", async (msg) => {
+      if (state === "granted") {
+        handleMicMessage(msg);
+        return;
+      }
+      if (state !== "pending") return; // une seule tentative par connexion
+      if (!msg || msg.type !== "auth" || typeof msg.proof !== "string") {
+        deny();
+        return;
+      }
+      state = "checking";
+      let expected;
+      try {
+        expected = await pairingProof(pairing.secret, nonce, peer.id, conn.peer);
+      } catch (err) {
+        console.error("Vérification de l'appairage impossible :", err);
+        deny();
+        return;
+      }
+      if (msg.proof !== expected) {
+        deny();
+        return;
+      }
+      if (settle("granted")) acceptParent(conn);
+    });
+
+    const sendChallenge = () => conn.send({ type: "challenge", nonce });
+    if (conn.open) sendChallenge();
+    else conn.on("open", sendChallenge);
   });
 
   peer.on("error", (err) => {
@@ -533,7 +648,8 @@ function setParentStatus(text, kind) {
 const urlParams = new URLSearchParams(location.search);
 if (urlParams.get("role") === "parent") {
   showView("parent");
-  if (urlParams.get("code")) parentCodeInput.value = urlParams.get("code");
+  const linked = parsePairingCode(new URLSearchParams(location.hash.slice(1)).get("code"));
+  if (linked) parentCodeInput.value = formatPairingCode(linked);
 }
 
 // L'AudioContext doit naître pendant un geste de l'utilisateur, sinon iOS le
@@ -553,17 +669,18 @@ document.addEventListener("pointerdown", () => {
 });
 
 parentConnectBtn.addEventListener("click", () => {
-  const code = parentCodeInput.value.trim();
-  if (!/^\d{4}$/.test(code)) {
-    setParentStatus("Entrez un code à 4 chiffres", "error");
+  const pairing = parsePairingCode(parentCodeInput.value);
+  if (!pairing) {
+    setParentStatus("Entrez les 12 caractères du code affiché dans la chambre", "error");
     return;
   }
   ensureParentAudioCtx();
-  connectToMic(code);
+  connectToMic(pairing);
 });
 
-async function connectToMic(code) {
-  parentState.lastCode = code;
+async function connectToMic(pairing) {
+  const micPeerId = PEER_ID_PREFIX + pairing.room;
+  parentState.lastCode = pairing;
   parentState.lastHb = null;
   parentState.lastHbAt = 0;
   clearAlarm();
@@ -581,11 +698,36 @@ async function connectToMic(code) {
   peer.on("open", () => {
     // Signale juste notre présence au micro ; c'est lui qui nous rappellera
     // avec son flux audio réel (voir le commentaire côté micro).
-    parentState.pairConn = peer.connect(PEER_ID_PREFIX + code, { reliable: true });
-    parentState.pairConn.on("data", handleParentMessage);
+    const conn = peer.connect(micPeerId, { reliable: true });
+    parentState.pairConn = conn;
+    let answered = false;
+    conn.on("data", (msg) => {
+      // Le micro n'envoie le son qu'après cette preuve (voir "Appairage").
+      if (msg && msg.type === "challenge" && typeof msg.nonce === "string") {
+        if (answered) return;
+        answered = true;
+        pairingProof(pairing.secret, msg.nonce, micPeerId, peer.id)
+          .then((proof) => conn.send({ type: "auth", proof }))
+          .catch((err) => {
+            console.error("Preuve d'appairage impossible :", err);
+            setParentStatus("Appairage impossible sur ce navigateur", "error");
+          });
+        return;
+      }
+      if (msg && msg.type === "denied") {
+        setParentStatus("Code incorrect — vérifiez-le", "error");
+        return;
+      }
+      handleParentMessage(msg);
+    });
   });
 
   peer.on("call", (call) => {
+    // Seul le micro auquel on vient de s'appairer a le droit de nous appeler.
+    if (call.peer !== micPeerId) {
+      call.close();
+      return;
+    }
     call.answer(); // ce téléphone n'envoie aucun audio, il écoute seulement
     parentState.call = call;
 

@@ -16,11 +16,26 @@ par ce service, uniquement les infos de connexion).
 
 1. Ouvrez la page sur les deux téléphones (voir déploiement ci-dessous).
 2. Sur le téléphone dans la chambre : choisissez **🎙️ Chambre du bébé**,
-   autorisez le micro. Un code à 4 chiffres et un QR code s'affichent.
-3. Sur le téléphone du parent : choisissez **🔊 Côté parent**, entrez le code
-   (ou scannez le QR code avec l'appareil photo, qui ouvrira directement la
-   bonne page).
+   autorisez le micro. Un code d'appairage à 12 caractères et un QR code
+   s'affichent.
+3. Sur le téléphone du parent : scannez le QR code avec l'appareil photo (il
+   ouvre directement la bonne page, code pré-rempli), ou choisissez
+   **🔊 Côté parent** et saisissez le code.
 4. Le son se met à circuler automatiquement dès la connexion établie.
+
+## Sécurité de l'appairage
+
+Le code d'appairage est tiré au hasard à chaque ouverture de l'écran
+« Chambre du bébé » (générateur cryptographique du navigateur). Ses 6 premiers
+caractères désignent la « salle » sur PeerJS Cloud ; les 6 suivants sont un
+secret qui n'est jamais transmis. Le micro n'envoie le son — et son état —
+qu'à un parent qui prouve connaître ce secret en signant un défi aléatoire
+(HMAC-SHA256). Trouver ou deviner l'identifiant de la salle ne suffit donc
+pas pour écouter. Dans le QR code, le code est placé dans le fragment du lien
+(`#code=…`), que le navigateur n'envoie à aucun serveur.
+
+Conséquence pratique : ne partagez ni le code ni une photo du QR code, et
+fermez l'écran « Chambre du bébé » quand la surveillance est terminée.
 
 ## Côté parent : bruit et vérification du système
 

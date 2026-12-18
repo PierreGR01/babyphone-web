@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#12141c">
 <title>BabyPhone Web</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>%F0%9F%91%B6</text></svg>">
-<link rel="stylesheet" href="style.css?v=7">
+<link rel="stylesheet" href="style.css?v=8">
 </head>
 <body>
 
@@ -40,9 +40,9 @@
 
     <div id="mic-pairing" hidden>
       <p class="hint">Sur le téléphone du parent, entrez ce code&nbsp;:</p>
-      <div id="mic-code" class="pairing-code">----</div>
+      <div id="mic-code" class="pairing-code">····-····-····</div>
       <div id="mic-qr" class="qr-box"></div>
-      <p class="hint-small">ou scannez ce QR code avec l'appareil photo</p>
+      <p class="hint-small">ou, plus simple, scannez ce QR code avec l'appareil photo</p>
     </div>
 
     <div id="mic-live" class="live-panel" hidden>
@@ -60,7 +60,7 @@
 
     <div id="parent-connect">
       <p class="hint">Entrez le code affiché sur le téléphone dans la chambre&nbsp;:</p>
-      <input id="parent-code-input" class="code-input" inputmode="numeric" maxlength="4" placeholder="0000" autocomplete="off">
+      <input id="parent-code-input" class="code-input" inputmode="text" maxlength="14" placeholder="XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" aria-label="Code d'appairage à 12 caractères">
       <button id="parent-connect-btn" class="primary-btn">Se connecter</button>
     </div>
 
@@ -109,6 +109,6 @@
 
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
-<script src="app.js?v=7"></script>
+<script src="app.js?v=8"></script>
 </body>
 </html>
